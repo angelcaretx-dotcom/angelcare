@@ -54,18 +54,29 @@ class SeeOther(HttpResponseRedirect):
     status_code = 303
 
 
-def private_page(view):
-    """Every answer of the pay pages: never stored, never indexed, and its address never passed on."""
+def _private(referrer: str):
+    """Every answer of the pay pages: never stored, never indexed, and its address never passed on to another site."""
 
-    @wraps(view)
-    def wrapped(request, *args, **kwargs):
-        response = view(request, *args, **kwargs)
-        response["Cache-Control"] = "no-store"
-        response["Referrer-Policy"] = "no-referrer"
-        response["X-Robots-Tag"] = "noindex"
-        return response
+    def decorator(view):
+        @wraps(view)
+        def wrapped(request, *args, **kwargs):
+            response = view(request, *args, **kwargs)
+            response["Cache-Control"] = "no-store"
+            response["Referrer-Policy"] = referrer
+            response["X-Robots-Tag"] = "noindex"
+            return response
 
-    return wrapped
+        return wrapped
+
+    return decorator
+
+
+private_page = _private("no-referrer")
+# The page with the button can't say "no-referrer": from such a page a browser sends the button's
+# POST with "Origin: null" (checked in Chrome and Edge, 2026-11-26), and Django's CSRF check then
+# refuses every press. "same-origin" lets the press through, and the page's address (which holds
+# the pay link's token) still never goes to another site: not to Stripe, not anywhere.
+private_form_page = _private("same-origin")
 
 
 def _page(request, *, status=200, **context):
@@ -76,10 +87,10 @@ def _refused(request, reason: str = "", *, status=200):
     return _page(request, status=status, state="refused", message=GENERIC, reason=reason)
 
 
-# The view checks the CSRF token itself (csrf_protect), inside `private_page`, so that even a
+# The view checks the CSRF token itself (csrf_protect), inside `private_form_page`, so that even a
 # refused POST carries the three headers; csrf_exempt only tells the site-wide check to stand aside.
 @csrf_exempt
-@private_page
+@private_form_page
 @require_http_methods(["GET", "POST"])
 @csrf_protect
 def pay(request, token):
@@ -172,6 +183,9 @@ def stripe_webhook(request):
     recorded. Each event is handled once; a repeat answers 200 and does
     nothing. 503 only when Stripe can't be asked, so that Stripe sends the
     report again.
+
+    A refund is recorded on the payment it names. When that payment isn't
+    recorded yet, Stripe is asked about it first (`checkout.catch_up`).
     """
     secrets = payments.webhook_secrets()
     if not secrets:
@@ -226,6 +240,17 @@ def stripe_webhook(request):
                 return _answer("Already handled.")
             checkout.apply_session(state, failed=event_type == "checkout.session.async_payment_failed")
         return _answer("Recorded.")
+
+    if event_type == "charge.refunded":
+        # The refund's own payment may not be recorded yet (its report is late or lost). Stripe is
+        # asked about that price's pages first, so the refund has a payment to be recorded on. If
+        # Stripe can't be asked, the report is not remembered and Stripe sends it again.
+        metadata = thing.get("metadata")
+        named = metadata.get("quote") if isinstance(metadata, dict) else None
+        try:
+            checkout.catch_up(thing.get("payment_intent"), named)
+        except PaymentError:
+            return _answer("Try again later.", 503)
 
     with transaction.atomic():
         if not _record(event_id, event_type):

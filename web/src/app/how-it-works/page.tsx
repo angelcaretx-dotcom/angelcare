@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 
 /**
  * Every statement on this page describes how the service actually runs
- * (docs/decisions/0047, 0048 and 0049, plus the booking and driver-app
+ * (docs/decisions/0047 to 0050, plus the booking and driver-app
  * decisions before them). No prices, and nothing about how drivers and
  * vehicles are vetted: rates and internal rules are not published on the
  * website (owner, 2026-11-05 and 2026-11-26).
@@ -19,6 +19,11 @@ export const metadata: Metadata = {
  * ride back without waiting means is stated as plain fact, as the price
  * email does: it does not say which choice costs less or how long a wait
  * would be.
+ *
+ * Step 3 (0050): the price email carries a pay link only while the office
+ * has online payment switched on, so the step says "when it has one"
+ * and keeps calling or writing as the other way to book. The refund
+ * rule is on the Terms page, not repeated here.
  */
 const steps = [
   {
@@ -36,10 +41,10 @@ const steps = [
     ],
   },
   {
-    title: "Confirm your ride",
+    title: "Pay online, or call us to book",
     body: [
-      "Your ride is not booked until you confirm it. Call us or send us a message with your reference number, and we put your ride on the schedule.",
-      "If you set up an online account, you can follow your ride under My trips, where it shows as Confirmed.",
+      "Your ride is not booked until you accept the price. You can pay with the secure link in the email, when it has one: you pay by card on a secure payment page, and we never see or keep your card number. Or you can call us or send us a message with your reference number.",
+      "Either way, our office then puts your ride on the schedule and confirms it with you. If you set up an online account, you can follow your ride under My trips, where it shows as Confirmed.",
     ],
   },
   {

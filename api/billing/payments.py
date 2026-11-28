@@ -259,8 +259,11 @@ class StripeProvider(PaymentProvider):
         if livemode != self.livemode:
             logger.warning("Stripe call refused: step=%s error=LivemodeMismatch", step)
             raise PaymentError(UNAVAILABLE, step=step)
-        return Session(id=session_id, url=url, expires_at=datetime.fromtimestamp(expires, tz=dt_timezone.utc),
-                       livemode=livemode)
+        try:
+            closes = datetime.fromtimestamp(expires, tz=dt_timezone.utc)
+        except (OverflowError, OSError, ValueError):  # a number no calendar holds
+            raise self._unreadable(step) from None
+        return Session(id=session_id, url=url, expires_at=closes, livemode=livemode)
 
     @staticmethod
     def create_params(*, amount_cents, reference, quote_id, success_url, cancel_url, expires_at) -> dict:
@@ -373,7 +376,9 @@ class FakeProvider(PaymentProvider):
     local development when DEBUG is on and no key is set.
 
     For tests: `calls` lists what was asked, in order; `pay()` and `set()`
-    change what "Stripe" would answer; `down = True` makes every call fail.
+    change what "Stripe" would answer; `down = True` makes every call fail;
+    a key in `in_use` is one Stripe is still working on for another
+    request, so asking under it again gets Stripe's 409.
     """
 
     def __init__(self, *, livemode: bool = False):
@@ -381,6 +386,7 @@ class FakeProvider(PaymentProvider):
         self.sessions: dict[str, dict] = {}
         self.calls: list[tuple[str, dict]] = []
         self.down = False
+        self.in_use: set[str] = set()
         self._by_key: dict[str, tuple[dict, str]] = {}
 
     def _begin(self, step: str, **what) -> None:
@@ -395,6 +401,9 @@ class FakeProvider(PaymentProvider):
                  "expires_at": expires_at}
         self.check_create(**{**asked, "quote_id": quote_id})
         self._begin("create_session", **asked)
+        if idempotency_key in self.in_use:
+            raise PaymentError("Stripe did not accept the request (HTTP 409, idempotency_key_in_use).",
+                               step="create_session", http_status=409, code="idempotency_key_in_use")
         if idempotency_key in self._by_key:
             first, session_id = self._by_key[idempotency_key]
             if first != asked:

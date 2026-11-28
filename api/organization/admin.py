@@ -40,6 +40,8 @@ class OrganizationAdmin(AngelCareModelAdmin):
             "title": "Office guide: from a new request to a paid ride",
             "can_quote": request.user.has_perm("billing.add_quote"),
             "can_bill": request.user.has_perm("billing.add_invoice"),
+            # Online payments (ADR 0050): the guide links the payment pages only for those who can open them.
+            "can_see_payments": request.user.has_perm("billing.view_payment"),
         })
 
     def launch_view(self, request):

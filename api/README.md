@@ -163,6 +163,41 @@ provider-specific is hard-coded in application code. In production,
 `DJANGO_SECRET_KEY` and `DATABASE_URL` are required (the app refuses to
 start without them when `DJANGO_DEBUG` is off).
 
+**Online payment (Stripe Checkout, ADR 0050).** Three variables, named
+without the `DJANGO_` prefix because the Vercel project already holds
+the first one under this name. All three are empty in `.env.example`,
+and with any of the first two missing online payment is simply off:
+nothing fails, and a price email has no pay link.
+
+| Variable | What it is |
+|---|---|
+| `STRIPE_SECRET_KEY` | The key the server calls Stripe with. Best a restricted key (`rk_...`) limited to "Checkout Sessions: Write"; a secret key (`sk_...`) also works. Never the publishable key (`pk_...`), which this system does not use |
+| `STRIPE_WEBHOOK_SECRET` | The signing secret (`whsec_...`) of the webhook endpoint registered in Stripe for `https://<the API's address>/api/v1/payments/stripe/webhook/` (trailing slash included). Two secrets separated by a comma are accepted while one is being replaced |
+| `STRIPE_ALLOW_TEST` | `1` lets a test key (`sk_test_`, `rk_test_`) be used while `DJANGO_DEBUG` is off; the admin's payment pages then say "Stripe TEST MODE". Unset in normal running |
+
+- Online payment is offered only when the first two are set **and** an
+  Administrator has switched it on in the admin (Billing > Payment
+  settings). `settings.PAYMENTS_CONFIGURED` is the first half of that.
+- The webhook in Stripe listens to six events:
+  `checkout.session.completed`,
+  `checkout.session.async_payment_succeeded`,
+  `checkout.session.async_payment_failed`, `checkout.session.expired`,
+  `charge.refunded` and `charge.dispute.created`, with "Snapshot"
+  payloads. The API version the code calls Stripe with is pinned in
+  `billing/payments.py` (`STRIPE_VERSION`).
+- Locally, with `DJANGO_DEBUG` on and no key, an in-memory provider
+  stands in (`billing.payments.FakeProvider`), so once the switch is on
+  the pay page can be opened without Stripe. Under `manage.py test` the three variables are
+  dropped before anything reads them: the tests never hold a key and
+  never reach the network, whatever is in `.env`.
+- The code is in `billing/`: `payments.py` (the provider and "is it
+  paid?"), `checkout.py` (starting a payment, recording what Stripe
+  says, the daily check, the webhook's signature), `pay_views.py` (the
+  pay page, the return page, the webhook) and `stripe_keys.py`.
+- Going live is a checklist for the owner, in order, in
+  `docs/decisions/0050-online-payment.md`. Migrate first
+  (`billing.0006`, `notifications.0010`), then deploy.
+
 ## Deployment (production — not required for local development)
 
 The admin is at **https://admin.angelcaretransit.com** (the bare address

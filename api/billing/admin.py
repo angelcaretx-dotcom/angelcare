@@ -474,7 +474,8 @@ class PaymentAdmin(TestModeNoticeMixin, AccessLoggedAdminMixin, AngelCareModelAd
     show up on the payment once Stripe reports them.
     """
 
-    list_display = ("created_at", "reference", "status", "asked", "paid_amount", "refunded_amount", "paid_at")
+    list_display = ("created_at", "reference", "status", "kind", "asked", "paid_amount", "refunded_amount",
+                    "paid_at")
     list_filter = ("status",)
     # The reference is the start of the request's id, so "#3FA9C2D1" finds its payments.
     search_fields = ("^quote__trip_request__id", "=session_id", "=payment_intent_id")
@@ -499,8 +500,10 @@ class PaymentAdmin(TestModeNoticeMixin, AccessLoggedAdminMixin, AngelCareModelAd
         # People type the reference the way it is printed, with its "#".
         return super().get_search_results(request, queryset, search_term.replace("#", " ").strip())
 
-    # "Check with Stripe" is offered on a payment that isn't settled.
-    CHECKABLE = (PaymentStatus.OPEN, PaymentStatus.NEEDS_ATTENTION)
+    # "Check with Stripe" is offered on every payment Stripe opened a page for that isn't recorded as
+    # paid. That includes one marked Expired or Failed here: the customer may have paid on its page
+    # without the news reaching us.
+    CHECKABLE = (PaymentStatus.OPEN, PaymentStatus.EXPIRED, PaymentStatus.FAILED, PaymentStatus.NEEDS_ATTENTION)
 
     def get_urls(self):
         return [

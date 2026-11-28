@@ -18,9 +18,10 @@ export default function TermsPage() {
       <div className="mt-4 max-w-2xl rounded-lg border border-amber-500/40 bg-amber-50 p-4 text-sm text-amber-900">
         <strong>Draft — pending legal review.</strong> This page has not been
         reviewed by an attorney and should not be treated as a final,
-        binding agreement until it is. It does not contain pricing,
-        cancellation, or service-level terms, which have not yet been
-        defined.
+        binding agreement until it is. It states how cancellations and
+        refunds work for a ride paid online. It does not contain prices or
+        service-level terms: each trip is priced on its own details, and
+        the price is sent by email.
       </div>
 
       <div className="mt-8 max-w-2xl space-y-6 text-foreground/80">
@@ -44,6 +45,39 @@ export default function TermsPage() {
             This website and its request form are not monitored in real
             time and must not be used for medical emergencies. If you are
             experiencing a medical emergency, call 911 immediately.
+          </p>
+        </section>
+        <section>
+          <h2 className="text-lg font-semibold text-foreground">
+            Cancellations and refunds
+          </h2>
+          <p className="mt-2">
+            These rules apply to a ride you paid for online, by card, with
+            the secure link in our price email. Paying accepts the price;
+            our office then schedules the ride and confirms it.
+          </p>
+          <ul className="mt-2 list-disc space-y-1 pl-6">
+            <li>
+              If you cancel at least 24 hours before your pickup time, we
+              refund your payment in full.
+            </li>
+            <li>
+              If we cannot do the ride, we refund your payment in full.
+            </li>
+            <li>
+              There is no refund if you cancel less than 24 hours before
+              your pickup time, or if you are not there when the driver
+              arrives.
+            </li>
+          </ul>
+          <p className="mt-2">
+            The price you pay is final, with one exception: if your driver
+            waits longer than the waiting time your price covers, the extra
+            waiting is billed after the ride. If the wait is shorter, nothing
+            is refunded.
+          </p>
+          <p className="mt-2">
+            To cancel a ride, call us at {siteConfig.phone}.
           </p>
         </section>
         <section>

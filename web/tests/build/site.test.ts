@@ -20,7 +20,8 @@ if (!existsSync(APP_DIR)) {
 // Framework-generated error pages, not site content.
 const FRAMEWORK_PAGES = new Set(["_not-found.html", "_global-error.html"]);
 
-// Private rider pages (ADR 0031) and the facility portal (ADR 0042): real routes, deliberately not in the sitemap.
+// Private rider pages (ADR 0031), the facility portal (ADR 0042) and the pages after a card payment
+// (ADR 0050): real routes, deliberately not in the sitemap.
 const PRIVATE_ROUTES = [
   "/account",
   "/account/login",
@@ -34,6 +35,8 @@ const PRIVATE_ROUTES = [
   "/facility/forgot-password",
   "/facility/set-password",
   "/facility/reset-password",
+  "/payment/received",
+  "/payment/cancelled",
 ];
 
 const routes = sitemap().map((entry) => new URL(entry.url).pathname);
@@ -168,3 +171,88 @@ describe.each(PRIVATE_ROUTES.map((route) => ({ route, file: fileForRoute(route) 
     });
   },
 );
+
+describe("paying an emailed price (ADR 0050)", () => {
+  const manifest = JSON.parse(readFileSync(join(APP_DIR, "../../routes-manifest.json"), "utf8")) as {
+    redirects: { source: string; destination: string; statusCode: number; regex: string }[];
+  };
+  const pay = manifest.redirects.filter((r) => r.source.startsWith("/pay/"));
+  // The shape of a pay link's token: three parts of letters, digits, "-" and "_", joined by ":".
+  const token = "ImY0N2FjMTBiLTU4Y2MtNDM3Mi1hNTY3LTBlMDJiMmMzZDQ3OSI:1tGxYz:Q-x_7Zk0aB3dEfGhIjKlMnOpQrStUvWxYz012345678";
+
+  it("sends a pay link to the API's pay page, as a temporary redirect", () => {
+    expect(pay).toHaveLength(1);
+    expect(pay[0].statusCode).toBe(307);
+    expect(pay[0].destination).toMatch(/^https?:\/\/[^/]+\/pay\/:token\/$/);
+    const pattern = new RegExp(pay[0].regex);
+    expect(pattern.test(`/pay/${token}`)).toBe(true);
+    // A mail program that rewrites ":" as "%3A" still gets through.
+    expect(pattern.test(`/pay/${token.replaceAll(":", "%3A")}`)).toBe(true);
+  });
+
+  it("does not redirect anything that isn't a pay link", () => {
+    const pattern = new RegExp(pay[0].regex);
+    for (const path of [
+      "/pay",
+      "/payment/received",
+      "/payment/cancelled",
+      `/pay/${token}/more`,
+      "/pay/a.b",
+      "/pay/a%2Fb",
+      "/pay/a b",
+      "/pay/<script>",
+      "/pay/..%2Fadmin",
+    ]) {
+      expect(pattern.test(path), path).toBe(false);
+    }
+  });
+
+  it("has no page at /payment or /pay, only the two pages after a payment", () => {
+    expect(existsSync(join(APP_DIR, "payment.html"))).toBe(false);
+    expect(existsSync(join(APP_DIR, "pay.html"))).toBe(false);
+    expect(existsSync(join(APP_DIR, "payment/received.html"))).toBe(true);
+    expect(existsSync(join(APP_DIR, "payment/cancelled.html"))).toBe(true);
+  });
+
+  it("says in plain words what happened, and shows no amount, reference or email address", () => {
+    const received = visibleText(load("payment/received.html")).replace(/\s+/g, " ");
+    expect(received).toContain("Thank you");
+    expect(received).toContain("We received your payment. We will schedule your ride and confirm it by email.");
+    const cancelled = visibleText(load("payment/cancelled.html")).replace(/\s+/g, " ");
+    expect(cancelled).toContain("No payment was taken");
+    expect(cancelled).toContain("You can use the link in your email again, or call us.");
+    for (const file of ["payment/received.html", "payment/cancelled.html"]) {
+      const doc = load(file);
+      expect(doc.querySelectorAll("h1")).toHaveLength(1);
+      const main = visibleText(doc);
+      expect(main).not.toMatch(/\$\s?\d/);
+      expect(main.match(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g) ?? []).toEqual([]);
+      const tels = [...doc.querySelectorAll('a[href^="tel:"]')].map((a) => a.getAttribute("href"));
+      expect(tels.length).toBeGreaterThan(0);
+      for (const tel of tels) expect(tel).toBe(siteConfig.phoneHref);
+    }
+  });
+
+  it("keeps search engines away from the pay links and the pages after a payment", () => {
+    const robots = readFileSync(join(APP_DIR, "robots.txt.body"), "utf8");
+    for (const path of ["/account", "/facility", "/payment", "/pay"]) {
+      expect(robots).toMatch(new RegExp(`^Disallow: ${path}$`, "m"));
+    }
+  });
+});
+
+describe("terms and how it works", () => {
+  it("state the refund rule on the Terms page, still marked as a draft", () => {
+    const terms = visibleText(load("terms.html")).replace(/\s+/g, " ");
+    expect(terms).toContain("Cancellations and refunds");
+    expect(terms).toContain("at least 24 hours before");
+    expect(terms).toContain("pending legal review");
+    expect(terms).not.toMatch(/\$\s?\d/);
+  });
+
+  it("tell the customer they can pay with the link in the email or call, without any price", () => {
+    const how = visibleText(load("how-it-works.html")).replace(/\s+/g, " ");
+    expect(how).toContain("secure link in the email");
+    expect(how).not.toMatch(/\$\s?\d/);
+  });
+});

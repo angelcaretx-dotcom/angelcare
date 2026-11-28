@@ -53,6 +53,8 @@ from .test_quotes import CONFIRMED, QuoteTestCase
 HOOK = "whsec_test_notasecret"
 WEBHOOK = "/api/v1/payments/stripe/webhook/"
 HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex"}
+# The page with the button says "same-origin" instead: see `pay_views.private_form_page`.
+PAGE_HEADERS = {**HEADERS, "Referrer-Policy": "same-origin"}
 # The generic refusal as it appears in the page's HTML (its apostrophe is escaped there).
 GENERIC = escape(pay_views.GENERIC)
 
@@ -402,7 +404,7 @@ class PayPageTests(FlowTestCase):
         self.assertNotContains(page, "/admin/")
         # The form's own token is random letters, so it is left out of this check.
         self.assertPrivate(re.sub(r'name="csrfmiddlewaretoken" value="[^"]+"', "", page.content.decode()))
-        for name, value in HEADERS.items():
+        for name, value in PAGE_HEADERS.items():
             self.assertEqual(page[name], value)
         # Nothing was asked of Stripe and nothing was written.
         self.assertEqual(self.provider.calls, [])
@@ -421,7 +423,7 @@ class PayPageTests(FlowTestCase):
         payment = Payment.objects.get()
         self.assertEqual(response["Location"], payment.session_url)
         self.assertTrue(response["Location"].startswith("https://checkout.stripe.com/"))
-        for name, value in HEADERS.items():
+        for name, value in PAGE_HEADERS.items():
             self.assertEqual(response[name], value)
         self.assertEqual((payment.quote, payment.attempt, payment.status, payment.amount_cents, payment.currency),
                          (quote, 1, PaymentStatus.OPEN, 6480, "usd"))
@@ -467,19 +469,100 @@ class PayPageTests(FlowTestCase):
         self.assertEqual((payment.attempt, payment.session_url), (1, outer.url))
         self.assertEqual(len(payments.get_provider().sessions), 1)
 
+    def test_a_double_click_waits_for_the_first_press_and_gets_the_same_page(self):
+        """
+        Stripe answers the second of two requests under one number with
+        "409, that number is in use" while it is still working on the first,
+        and says to wait and ask again under the same number.
+        """
+        quote = self.sent()
+        nested = []
+
+        class StillWorkingOnTheFirst(payments.FakeProvider):
+            def create_session(inner, **kwargs):
+                if not nested:
+                    nested.append(None)
+                    inner.in_use.add(kwargs["idempotency_key"])  # Stripe is working on the first press
+                    nested[0] = checkout.start(quote.pk)  # the second press arrives meanwhile
+                return super().create_session(**kwargs)
+
+        provider = StillWorkingOnTheFirst()
+        payments.substitute(provider)
+        # The second press's wait is the time Stripe needs to finish the first.
+        with mock.patch.object(checkout.time, "sleep", side_effect=lambda seconds: provider.in_use.clear()) as wait:
+            outer = checkout.start(quote.pk)
+        self.assertEqual(wait.call_count, 1)
+        self.assertTrue(outer.url)
+        self.assertEqual(nested[0], outer)  # both presses are sent to the same page
+        payment = Payment.objects.get()
+        self.assertEqual((payment.attempt, payment.status, payment.session_url),
+                         (1, PaymentStatus.OPEN, outer.url))
+        self.assertEqual(len(provider.sessions), 1)
+
+    def test_a_number_stripe_keeps_calling_in_use_is_never_given_up_on(self):
+        quote = self.sent()
+        self.provider.in_use.add(f"{quote.pk}-1")
+        with mock.patch.object(checkout.time, "sleep") as wait:
+            response = self.press(quote)
+        self.assertEqual(response.status_code, 503)
+        self.assertContains(response, pay_views.UNAVAILABLE, status_code=503)
+        self.assertEqual([call.args[0] for call in wait.call_args_list], list(checkout.IN_USE_PAUSES))
+        self.assertEqual(len(self.created()), len(checkout.IN_USE_PAUSES) + 1)
+        payment = Payment.objects.get()
+        # Not Failed: a new number could open a second page beside the one Stripe is still making.
+        self.assertEqual((payment.attempt, payment.status, payment.session_id), (1, PaymentStatus.OPEN, None))
+        # Once Stripe has finished, the next press gets the page of that same attempt.
+        self.provider.in_use.clear()
+        again = self.press(quote)
+        self.assertEqual(again.status_code, 303)
+        payment.refresh_from_db()
+        self.assertEqual((Payment.objects.count(), payment.attempt, again["Location"]), (1, 1, payment.session_url))
+        self.assertEqual(len(self.provider.sessions), 1)
+
     def test_the_button_needs_the_pages_own_token(self):
         quote = self.sent()
         strict = Client(enforce_csrf_checks=True)
         page = strict.get(self.pay_path(quote))
         refused = strict.post(self.pay_path(quote))
         self.assertEqual(refused.status_code, 403)
-        for name, value in HEADERS.items():
+        for name, value in PAGE_HEADERS.items():
             self.assertEqual(refused[name], value)
         self.assertFalse(Payment.objects.exists())
         self.assertEqual(self.provider.calls, [])
         token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page.content.decode()).group(1)
         accepted = strict.post(self.pay_path(quote), {"csrfmiddlewaretoken": token})
         self.assertEqual(accepted.status_code, 303)
+
+    def test_a_real_browsers_press_passes_the_csrf_check(self):
+        """
+        A browser sends the button's POST with an Origin header, and what it
+        says depends on the page's Referrer-Policy: from a "no-referrer" page
+        it is the word "null", which Django's CSRF check refuses, so no
+        customer could ever pay. The page must therefore not say
+        "no-referrer"; "same-origin" still keeps its address (the pay link's
+        token) from every other site.
+        """
+        quote = self.sent()
+        strict = Client(enforce_csrf_checks=True)
+        page = strict.get(self.pay_path(quote))
+        self.assertEqual(page["Referrer-Policy"], "same-origin")
+        self.assertContains(page, '<meta name="referrer" content="same-origin">')
+        self.assertNotContains(page, "no-referrer")
+        token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page.content.decode()).group(1)
+        # What a browser sends from a "no-referrer" page: refused, and nothing is opened.
+        refused = strict.post(self.pay_path(quote), {"csrfmiddlewaretoken": token}, headers={"origin": "null"})
+        self.assertEqual(refused.status_code, 403)
+        self.assertFalse(Payment.objects.exists())
+        # What a browser sends from this page: its own address as the origin.
+        accepted = strict.post(self.pay_path(quote), {"csrfmiddlewaretoken": token},
+                               headers={"origin": "http://testserver"})
+        self.assertEqual(accepted.status_code, 303)
+        self.assertTrue(accepted["Location"].startswith("https://checkout.stripe.com/"))
+        # Over HTTPS, as in production, with the Referer a "same-origin" page sends.
+        secure = strict.post(self.pay_path(quote), {"csrfmiddlewaretoken": token}, secure=True,
+                             headers={"origin": "https://testserver",
+                                      "referer": f"https://testserver{self.pay_path(quote)}"})
+        self.assertEqual(secure.status_code, 303)
 
     def test_other_methods_are_refused(self):
         quote = self.sent()
@@ -648,6 +731,80 @@ class PayPageTests(FlowTestCase):
         self.assertEqual(response["Location"], second.session_url)
         # Never two open at once.
         self.assertEqual(quote.payments.filter(status=PaymentStatus.OPEN).count(), 1)
+        # Stripe was asked about the first page before it made way: our own clock is not enough.
+        self.assertIn(("retrieve_session", {"session_id": first.session_id}), self.provider.calls)
+
+    def later(self, **after):
+        """The clock moved on: the page opened a moment ago has closed at Stripe (it stays open for an hour)."""
+        return mock.patch.object(timezone, "now", return_value=timezone.now() + timedelta(**after))
+
+    def test_a_page_paid_without_the_news_reaching_us_is_recorded_at_the_next_press_and_not_charged_again(self):
+        quote = self.sent()
+        first = self.opened(quote)
+        self.provider.pay(first.session_id)  # paid at Stripe: no webhook came, and the return page never loaded
+        emails = len(mail.outbox)
+        with self.later(minutes=61):
+            # Opening the link still shows the button, and still asks Stripe nothing.
+            calls = len(self.provider.calls)
+            self.assertContains(self.client.get(self.pay_path(quote)), "Continue to secure payment")
+            self.assertEqual(len(self.provider.calls), calls)
+            response = self.press(quote)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, checkout.ALREADY_PAID)
+        self.assertNotIn("Location", response)
+        first.refresh_from_db()
+        self.assertEqual((first.status, first.paid_cents), (PaymentStatus.PAID, 6480))
+        self.assertTrue(payments.request_paid(quote.trip_request))
+        # No second page was opened, here or at Stripe.
+        self.assertEqual(Payment.objects.count(), 1)
+        self.assertEqual((len(self.created()), len(self.provider.sessions)), (1, 1))
+        # The office is told to schedule the ride and the customer that the payment arrived.
+        self.assertEqual(len(mail.outbox), emails + 2)
+        self.assertEqual(AuditLog.objects.filter(action="payment_paid").count(), 1)
+
+    def test_while_stripe_can_not_be_asked_about_a_closed_page_no_second_page_is_opened(self):
+        quote = self.sent()
+        first = self.opened(quote)
+        self.provider.pay(first.session_id)
+        with self.later(minutes=61):
+            self.provider.down = True
+            response = self.press(quote)
+            self.assertEqual(response.status_code, 503)
+            self.assertContains(response, pay_views.UNAVAILABLE, status_code=503)
+            first.refresh_from_db()
+            self.assertEqual((Payment.objects.count(), first.status), (1, PaymentStatus.OPEN))
+            self.assertEqual(len(self.created()), 1)
+            self.provider.down = False
+            self.assertContains(self.press(quote), checkout.ALREADY_PAID)
+        self.assertEqual(Payment.objects.get().status, PaymentStatus.PAID)
+
+    def test_a_page_that_is_past_its_time_here_is_closed_on_stripes_answer_only(self):
+        quote = self.sent()
+        first = self.opened(quote)
+        # Our clock says the page has closed; Stripe still shows it, and the card is being charged.
+        Payment.objects.filter(pk=first.pk).update(expires_at=timezone.now() - timedelta(seconds=5))
+        self.provider.set(first.session_id, status="complete", payment_status="unpaid")
+        response = self.press(quote)
+        self.assertEqual(response.status_code, 503)  # no second page beside one that may yet be paid
+        first.refresh_from_db()
+        self.assertEqual((Payment.objects.count(), first.status, len(self.created())), (1, PaymentStatus.OPEN, 1))
+
+        # Stripe still shows it open and unpaid: it is closed there first, and only then replaced.
+        self.provider.set(first.session_id, status="open")
+        response = self.press(quote)
+        self.assertEqual(response.status_code, 303)
+        first.refresh_from_db()
+        second = quote.payments.get(attempt=2)
+        self.assertEqual((first.status, second.status), (PaymentStatus.EXPIRED, PaymentStatus.OPEN))
+        self.assertEqual(self.provider.sessions[first.session_id]["status"], "expired")
+        self.assertEqual(response["Location"], second.session_url)
+
+        # A page Stripe doesn't know under the server's key (made while testing) can't be paid: it makes way.
+        Payment.objects.filter(pk=second.pk).update(expires_at=timezone.now() - timedelta(seconds=5),
+                                                    session_id="cs_test_madewhiletesting")
+        self.assertEqual(self.press(quote).status_code, 303)
+        self.assertEqual([p.status for p in quote.payments.order_by("attempt")],
+                         [PaymentStatus.EXPIRED, PaymentStatus.EXPIRED, PaymentStatus.OPEN])
 
     def test_the_customer_is_only_ever_sent_to_stripes_own_page(self):
         quote = self.sent()
@@ -1138,6 +1295,78 @@ class WebhookTests(FlowTestCase):
         for bad in (True, "6480", -5, 0, None, 12.5):
             self.assertFalse(checkout.record_refund(payment.payment_intent_id, bad))
 
+    def refund_event(self, payment, amount, *, event_id) -> bytes:
+        """Stripe's report of a refund: the charge carries the quote id this system put on the payment."""
+        return self.event("charge.refunded", {
+            "id": "ch_test_1", "object": "charge", "amount_refunded": amount,
+            "payment_intent": self.provider.sessions[payment.session_id]["payment_intent"],
+            "metadata": {"quote": str(payment.quote_id)},
+        }, event_id=event_id)
+
+    def test_a_refund_reported_before_its_payment_was_recorded_is_not_lost(self):
+        payment = self.opened()
+        self.provider.pay(payment.session_id)  # paid at Stripe; its own report is late, and nobody came back
+        request = payment.quote.trip_request
+        body = self.refund_event(payment, 6480, event_id="evt_test_r1")
+
+        # Stripe can't be asked about the payment right now: the report is not remembered, so Stripe repeats it.
+        self.provider.down = True
+        self.assertEqual(self.deliver(body).status_code, 503)
+        self.assertFalse(PaymentEvent.objects.exists())
+        self.assertEqual(Payment.objects.get().status, PaymentStatus.OPEN)
+
+        self.provider.down = False
+        response = self.deliver(body)
+        self.assertEqual((response.status_code, response.json()), (200, {"detail": "Recorded."}))
+        payment.refresh_from_db()
+        # The payment was recorded from Stripe's own answer about its page, and then the refund on it.
+        self.assertEqual((payment.status, payment.paid_cents, payment.refunded_cents, payment.payment_intent_id),
+                         (PaymentStatus.PAID, 6480, 6480, "pi_fake0001"))
+        self.assertIsNotNone(payment.refunded_at)
+        self.assertFalse(payments.request_paid(request))  # refunded in full: the ride is not held as paid
+        self.assertEqual(AuditLog.objects.filter(action="payment_paid").count(), 1)
+        self.assertEqual(AuditLog.objects.filter(action="payment_refunded").count(), 1)
+        # The office may email a different price now, as after any full refund.
+        self.assertTrue(self.sent(request, miles="20").delivered)
+
+        # The payment's own report, arriving afterwards, changes nothing.
+        self.deliver(self.session_event(payment, event_id="evt_test_0002"))
+        payment.refresh_from_db()
+        self.assertEqual((payment.status, payment.refunded_cents), (PaymentStatus.PAID, 6480))
+        self.assertEqual(AuditLog.objects.filter(action="payment_paid").count(), 1)
+
+    def test_a_refund_only_makes_stripe_be_asked_about_a_price_of_ours_that_is_not_settled(self):
+        payment = self.opened()  # a page of ours, open and unpaid
+        calls = len(self.provider.calls)
+        for number, metadata in enumerate(({"quote": "0b0e7b1c-58a4-4e0c-9d52-3f8a6c1d2e4f"}, {"quote": "not-an-id"},
+                                           {"quote": 5}, {"quote": None}, {}, "text", None)):
+            charge = {"id": "ch_test_x", "object": "charge", "payment_intent": "pi_someoneelses",
+                      "amount_refunded": 500, "metadata": metadata}
+            response = self.deliver(self.event("charge.refunded", charge, event_id=f"evt_test_x{number}"))
+            self.assertEqual(response.status_code, 200, metadata)
+        self.assertEqual(len(self.provider.calls), calls)  # someone else's charge: Stripe is asked nothing
+        payment.refresh_from_db()
+        self.assertEqual((payment.status, payment.refunded_cents), (PaymentStatus.OPEN, 0))
+
+        # A refund of a payment already recorded needs no question either.
+        self.provider.pay(payment.session_id)
+        self.assertEqual(self.apply(payment), PaymentStatus.PAID)
+        calls = len(self.provider.calls)
+        self.assertEqual(self.deliver(self.refund_event(payment, 1000, event_id="evt_test_r2")).status_code, 200)
+        self.assertEqual(len(self.provider.calls), calls)
+        self.assertEqual(Payment.objects.get().refunded_cents, 1000)
+
+        # A report that names our price but another payment: Stripe is asked about our page, which
+        # is not paid, and nothing is recorded on it.
+        other = self.opened(self.sent(self.request(email="other@example.com")))
+        charge = {"id": "ch_test_y", "object": "charge", "payment_intent": "pi_someoneelses",
+                  "amount_refunded": 500, "metadata": {"quote": str(other.quote_id)}}
+        asked = self.asked("retrieve_session")
+        self.assertEqual(self.deliver(self.event("charge.refunded", charge, event_id="evt_test_y")).status_code, 200)
+        self.assertEqual(self.asked("retrieve_session"), asked + 1)
+        other.refresh_from_db()
+        self.assertEqual((other.status, other.refunded_cents), (PaymentStatus.OPEN, 0))
+
     def test_a_dispute_is_recorded_once_and_the_office_told(self):
         payment = self.paid()
         emails = len(mail.outbox)
@@ -1404,6 +1633,87 @@ class DailyCheckTests(FlowTestCase):
         self.assertIn("cancelled before the payment arrived", payment.attention_reason)
         self.assertEqual(len(mail.outbox), emails + 1)
 
+    def lost_payment(self, request=None) -> Payment:
+        """A page the customer paid on, with the news lost: no webhook, and the return page never loaded."""
+        payment = self.opened(self.sent(request or self.request()))
+        self.provider.pay(payment.session_id)
+        return payment
+
+    def test_a_page_closed_here_after_its_hour_for_a_newer_price_is_still_asked_about(self):
+        self.payments_on()
+        request = self.request()
+        payment = self.lost_payment(request)
+        with mock.patch.object(timezone, "now", return_value=timezone.now() + timedelta(hours=5)):
+            self.sent(request, miles="20")  # the office sends a newer price: the old page is closed here
+            payment.refresh_from_db()
+            self.assertEqual(payment.status, PaymentStatus.EXPIRED)
+            self.assertGreater(payment.updated_at, payment.expires_at)  # closed after Stripe's own closing time
+            emails = len(mail.outbox)
+            with self.captureOnCommitCallbacks(execute=True):
+                result = checkout.daily_check()
+        self.assertEqual(result, {"checked": 1, "paid": 0, "needs_attention": 1, "unreachable": 0})
+        payment.refresh_from_db()
+        self.assertEqual((payment.status, payment.paid_cents), (PaymentStatus.NEEDS_ATTENTION, 6480))
+        self.assertIn("replaced by a newer one", payment.attention_reason)
+        self.assertEqual(len(mail.outbox), emails + 1)  # the office is told
+
+    def test_a_page_closed_here_after_its_hour_for_a_cancellation_is_still_asked_about(self):
+        self.payments_on()
+        payment = self.lost_payment()
+        with mock.patch.object(timezone, "now", return_value=timezone.now() + timedelta(hours=2)):
+            with self.captureOnCommitCallbacks(execute=True):
+                rider_services.cancel_request(RiderAccount(User.objects.create_user(username="rider-test")),
+                                              payment.quote.trip_request)
+            payment.refresh_from_db()
+            self.assertEqual(payment.status, PaymentStatus.EXPIRED)
+            self.assertGreater(payment.updated_at, payment.expires_at)
+            with self.captureOnCommitCallbacks(execute=True):
+                result = checkout.daily_check()
+        self.assertEqual(result, {"checked": 1, "paid": 0, "needs_attention": 1, "unreachable": 0})
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, PaymentStatus.NEEDS_ATTENTION)
+        self.assertIn("cancelled before the payment arrived", payment.attention_reason)
+
+    def test_a_page_marked_closed_here_is_asked_about_every_day_and_recorded_if_it_was_paid(self):
+        self.payments_on()
+        payment = self.opened()
+        late = payment.expires_at + timedelta(minutes=15)
+        Payment.objects.filter(pk=payment.pk).update(status=PaymentStatus.EXPIRED, updated_at=late)
+        self.provider.set(payment.session_id, status="expired")
+        # A page that really closed unpaid: asking changes nothing.
+        self.assertEqual(checkout.daily_check(), {"checked": 1, "paid": 0, "needs_attention": 0, "unreachable": 0})
+        self.assertEqual(Payment.objects.get().status, PaymentStatus.EXPIRED)
+        # One that was paid after all is recorded, with its emails.
+        self.provider.pay(payment.session_id)
+        emails = len(mail.outbox)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(checkout.daily_check(), {"checked": 1, "paid": 1, "needs_attention": 0, "unreachable": 0})
+        self.assertEqual(Payment.objects.get().status, PaymentStatus.PAID)
+        self.assertEqual(len(mail.outbox), emails + 2)
+
+    def test_pages_still_open_are_asked_about_before_pages_closed_here(self):
+        self.payments_on()
+        for number in range(2):
+            closed = self.opened(self.sent(self.request(email=f"closed{number}@example.com")))
+            Payment.objects.filter(pk=closed.pk).update(status=PaymentStatus.EXPIRED)
+        paid = self.lost_payment(self.request(email="paid@example.com"))  # the newest row of the three
+        with mock.patch.object(checkout, "RECHECK_LIMIT", 2), self.captureOnCommitCallbacks(execute=True):
+            result = checkout.daily_check()
+        self.assertEqual(result, {"checked": 2, "paid": 1, "needs_attention": 0, "unreachable": 0})
+        self.assertEqual(Payment.objects.get(pk=paid.pk).status, PaymentStatus.PAID)
+
+    def test_a_page_stripe_does_not_know_under_this_key_does_not_stop_the_check(self):
+        """Pages made while testing, after the server's key was changed to the real one."""
+        self.payments_on()
+        for number in range(2):
+            unknown = self.opened(self.sent(self.request(email=f"test{number}@example.com")))
+            Payment.objects.filter(pk=unknown.pk).update(session_id=f"cs_test_madewhiletesting{number}")
+        paid = self.lost_payment(self.request(email="paid@example.com"))
+        with self.captureOnCommitCallbacks(execute=True):
+            result = checkout.daily_check()
+        self.assertEqual(result, {"checked": 1, "paid": 1, "needs_attention": 0, "unreachable": 0})
+        self.assertEqual(Payment.objects.get(pk=paid.pk).status, PaymentStatus.PAID)
+
     def test_stripe_being_down_leaves_everything_for_tomorrow(self):
         self.payments_on()
         for number in range(4):
@@ -1507,6 +1817,25 @@ class AdminPaymentTests(FlowTestCase):
         response = self.check(payment)
         self.assertContains(response, "Stripe could not be asked.")
         self.assertEqual(Payment.objects.get().status, PaymentStatus.OPEN)
+
+    def test_a_payment_marked_closed_here_can_be_checked_too(self):
+        """Closed in our table, yet the customer may have paid on its page without the news reaching us."""
+        self.login("Administrator")
+        payment = self.opened()
+        Payment.objects.filter(pk=payment.pk).update(status=PaymentStatus.EXPIRED)
+        self.assertContains(self.client.get(self.page(payment)), "Check with Stripe")
+        self.assertContains(self.check(payment), "this payment has not been paid")
+        self.provider.pay(payment.session_id)
+        self.assertContains(self.check(payment), "It is recorded as paid.")
+        self.assertEqual(Payment.objects.get().status, PaymentStatus.PAID)
+        # A row Stripe never opened a page for has nothing to ask about.
+        other = self.sent(self.request(email="other@example.com"))
+        self.provider.down = True
+        self.press(other)
+        self.provider.down = False
+        never_opened = other.payments.get()
+        Payment.objects.filter(pk=never_opened.pk).update(status=PaymentStatus.EXPIRED)
+        self.assertNotContains(self.client.get(self.page(never_opened)), "Check with Stripe")
 
     def test_a_payment_that_needed_attention_is_accepted_once_its_cause_is_fixed(self):
         self.login("Administrator")

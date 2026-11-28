@@ -1,7 +1,8 @@
 {% extends 'admin/base.html' %}
 {% comment %}
-Office guide (ADR 0048, 0049): how a request becomes a paid ride. Only CSS classes present in Unfold's
-precompiled stylesheet may be used here -- accounts.test_dashboard.DashboardTemplateTests checks.
+Office guide (ADR 0048, 0049, 0050, 0051): how a request becomes a paid ride. Only CSS classes present in
+Unfold's precompiled stylesheet may be used here -- accounts.test_dashboard.DashboardTemplateTests checks.
+No amounts on this page: every staff member can read it.
 {% endcomment %}
 {% load i18n %}
 {% block title %}{{ title }} | {{ site_title|default:_('Django site admin') }}{% endblock %}
@@ -76,6 +77,12 @@ precompiled stylesheet may be used here -- accounts.test_dashboard.DashboardTemp
             name the service.
         </p>
         <p class="text-sm mb-2">
+            <strong>Online payment.</strong> While online payment is switched on, the email also has a
+            <strong>Pay securely online</strong> button (see step 3). When you send a newer price for the same
+            request, the pay link of the older price stops working. A price that is already paid can't be
+            replaced: the page says so.
+        </p>
+        <p class="text-sm mb-2">
             <strong>Facility bookings.</strong> For a request booked in the facility portal the page says
             "Booked through the facility portal by" and the facility's name. Decide each time who pays. Email
             a price only when the person who booked pays for the ride. If the facility is invoiced, do not
@@ -99,10 +106,52 @@ precompiled stylesheet may be used here -- accounts.test_dashboard.DashboardTemp
     </div>
 
     <div class="bg-white border border-base-200 p-6 rounded-default shadow-xs dark:bg-base-900 dark:border-base-800" data-guide-step="confirm">
-        <h2 class="font-semibold mb-2 text-important">3. The customer confirms</h2>
+        <h2 class="font-semibold mb-2 text-important">3. The customer pays online, or calls</h2>
         <p class="text-sm mb-2">
-            The email tells the customer the ride is not booked yet. They confirm by calling or by sending a
-            website message with their reference number. Nothing is scheduled until they do.
+            The email tells the customer the ride is not booked yet. They accept the price in one of two ways.
+            Nothing is scheduled until they do.
+        </p>
+        <p class="text-sm mb-2">
+            <strong>By calling or writing.</strong> They call, or send a website message with their reference
+            number.
+        </p>
+        <p class="text-sm mb-2">
+            <strong>By paying online</strong>, while online payment is switched on. The customer presses
+            <strong>Pay securely online</strong> in the email and pays by card on a page run by Stripe, the card
+            processor. The card number never reaches this system. The link works until the pickup time. The
+            office then gets an email "Price &hellip; has been paid: schedule the ride", the customer gets "We
+            received your payment", and the request is listed on the dashboard under
+            <strong>Paid, waiting to be scheduled</strong> until its trip is made.
+        </p>
+        <p class="text-sm mb-2">
+            <strong>Paying does not schedule the ride and does not assign a driver.</strong> Do step 4, then
+            tell the customer the ride is confirmed. The system does not send that message by itself.
+        </p>
+        <p class="text-sm mb-2">
+            <strong>A paid price is final.</strong> The price page offers no new price for a ride that is paid.
+            If the price has to change, the payment is refunded in Stripe first, then a new price is sent. The
+            one thing billed afterwards is waiting beyond what was paid for (step 7).
+        </p>
+        <p class="text-sm mb-2">
+            <strong>Cancellations and refunds.</strong> The system never refunds by itself: a refund is made by
+            a person, in Stripe. When a ride that was paid is cancelled or declined, the admin says "a refund
+            may be due" and the payment is listed on the dashboard under
+            <strong>Payments needing attention</strong>. The same list shows a payment that arrived but could
+            not be accepted (for example for a price that was replaced, or a second payment for the same ride)
+            and a payment the cardholder disputed with their bank. The payment's page says why. Each one stays
+            on the list until it is refunded in full in Stripe; the refund shows on the payment a minute or so
+            after it is made.
+            {% if can_see_payments %}
+            Every payment is in <a href="{% url 'admin:billing_payment_changelist' %}" class="text-primary-600 underline">Payments</a>:
+            search by the reference number. On a payment that is not recorded as paid (open, expired, failed
+            or needs attention), <strong>Check with Stripe</strong> asks Stripe where it stands and records the
+            answer: use it when a customer says they paid and the payment does not show as paid. The refund
+            rule the customer is shown, and the switch that turns online payment on or off, are in
+            <a href="{% url 'admin:billing_paymentterms_changelist' %}" class="text-primary-600 underline">Payment settings</a>.
+            A request or a price that has a payment can't be deleted: set the request Cancelled instead.
+            {% else %}
+            An Administrator looks after that list and the refunds.
+            {% endif %}
         </p>
     </div>
 
@@ -117,6 +166,10 @@ precompiled stylesheet may be used here -- accounts.test_dashboard.DashboardTemp
             ride back is created at the same time: at the time they asked for, or at an estimated time if
             they will call or the driver waits. The miles from the emailed price are copied to the trip, so
             the invoice charges what the customer was told.
+        </p>
+        <p class="text-sm mb-2">
+            For a ride that was paid online, saving the trip takes the request off the dashboard list "Paid,
+            waiting to be scheduled". Now tell the customer the ride is confirmed.
         </p>
     </div>
 
@@ -184,6 +237,14 @@ precompiled stylesheet may be used here -- accounts.test_dashboard.DashboardTemp
             {% endif %}
             A wait-and-return ride is invoiced on the wait the driver app recorded, so it can differ from the
             wait the customer expected.
+        </p>
+        <p class="text-sm mb-2">
+            <strong>A ride that was paid online.</strong> Its invoice repeats the price that was paid, line for
+            line, and its notes say "Paid online" with the date and the reference. It is still a Draft: check
+            it and mark it Paid yourself. If the driver waited longer than the customer paid for, the invoice
+            for the ride back has one more line, "Extra waiting time": that part is still owed. A shorter wait
+            changes nothing. A no-show on a paid ride is invoiced the no-show fee, and its notes say to settle
+            the payment by hand.
         </p>
     </div>
 </div>

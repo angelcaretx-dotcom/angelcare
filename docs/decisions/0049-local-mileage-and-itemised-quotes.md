@@ -286,10 +286,14 @@ it to be run.
   invoiced on the old card. To invoice on the new card, send a new
   price.
 - The customer still books by calling or writing (ADR 0047). There is no
-  "accept" or "pay" link yet.
+  "accept" or "pay" link yet. (Since ADR 0050 the email can carry a pay
+  link.)
 - **Release:** no migration. Merge and deploy.
 
 ## Decided, not built yet
+
+> **Built by [ADR 0050](0050-online-payment.md)** (2026-11-26). The
+> decisions below are unchanged; that ADR says how they work.
 
 Owner decisions of 2026-11-26, recorded here so the next release starts
 from them. Nothing in this release takes a payment.

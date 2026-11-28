@@ -67,8 +67,10 @@ class Line:
     never from the label. Both are blank on driver pay lines and the no-show
     fee, and missing from rows saved before them.
 
-    `extra` holds further keys saved with the line. Only a discount line has
-    any (ADR 0051): `percent` and `reason`.
+    `extra` holds further keys saved with the line. A discount line has
+    `percent` and `reason` (ADR 0051). The first line of an emailed price
+    holds what the price as a whole promised (ADR 0050, see `quote`):
+    `round_trip`, and the wait rules it was sold on.
     """
 
     label: str
@@ -378,8 +380,30 @@ def price(trip: Trip) -> tuple[RateCard, list[Line]]:
 
 
 def _prices_a_ride_back(quote: Quote) -> bool:
-    """Was a ride back part of this saved price? Its lines name a ride, or charge for waiting."""
-    return any(entry.get("leg") in ("there", "back") or entry.get("kind") == "wait" for entry in quote.lines)
+    """
+    Was a ride back part of this saved price? The price says so itself
+    (`round_trip`, see `quote`). A price saved before that key is judged by
+    its lines: they name a ride, or charge for waiting.
+
+    Never decided from the request as it is now: a one-way request changed
+    to a round trip after payment would then get its ride back for free.
+    """
+    return any(entry.get("round_trip") or entry.get("leg") in ("there", "back") or entry.get("kind") == "wait"
+               for entry in quote.lines)
+
+
+def _wait_sold(quote: Quote, card: RateCard, service: str) -> tuple[int, int, Decimal]:
+    """
+    The wait rules a saved price was sold on: (free minutes, minutes in a
+    block, the rate per block). They are kept with the price (see `quote`),
+    so a rate card edited afterwards changes nothing for a ride that was
+    paid. Only a price saved before they were kept falls back to the card.
+    """
+    sold = next((entry for entry in quote.lines if "wait_block_minutes" in entry), {})
+    free = int(sold.get("wait_free_minutes", card.wait_free_minutes))
+    block = max(1, int(sold.get("wait_block_minutes", card.wait_block_minutes)))
+    rate = Decimal(str(sold["wait_rate"])) if "wait_rate" in sold else card.wait_rate_for(service)
+    return free, block, rate or Decimal(0)
 
 
 def _stored_line(entry: dict) -> Line:
@@ -405,7 +429,9 @@ def _paid_lines(trip: Trip, quote: Quote, card: RateCard, ride_back: bool) -> li
     Waiting is the one thing billed after the ride: when the driver app
     recorded a longer wait than was paid for, the ride back's invoice adds
     the extra blocks at the wait rate. A shorter wait changes nothing, and
-    a wait that wasn't measured counts as the wait that was paid for.
+    a wait that wasn't measured counts as the wait that was paid for. The
+    free minutes, the length of a block and the rate are the ones the price
+    was sold on (`_wait_sold`), not the card's as it is today.
     """
     charges = [entry for entry in quote.lines if entry.get("kind") != "discount"]
     waits = [entry for entry in charges if entry.get("kind") == "wait"]
@@ -417,13 +443,14 @@ def _paid_lines(trip: Trip, quote: Quote, card: RateCard, ride_back: bool) -> li
     mine = [entry for entry in charges if entry.get("kind") != "wait" and entry.get("leg") == "back"]
     lines = _less_discount([_stored_line(entry) for entry in mine + waits], rest)
     measured = wait_minutes(trip)
-    # The rate that was paid, when the price had a wait line; otherwise the card's.
-    rate = Decimal(str(waits[0]["unit"])) if waits else card.wait_rate_for(trip.service_type)
+    free, block, rate = _wait_sold(quote, card, trip.service_type)
+    if waits:
+        rate = Decimal(str(waits[0]["unit"]))  # the rate that was paid
     if measured is not None and rate:
         bought = int(sum((Decimal(str(entry["quantity"])) for entry in waits), Decimal(0)))
-        extra = card.wait_blocks(measured) - bought
+        extra = math.ceil(max(0, measured - free) / block) - bought
         if extra > 0:
-            covered = card.wait_free_minutes + bought * max(1, card.wait_block_minutes)
+            covered = free + bought * block
             lines.append(Line(f"Extra waiting time ({measured - covered} min beyond the {covered} paid for)",
                               Decimal(extra), rate, kind="extra_wait"))
     return lines
@@ -614,6 +641,15 @@ def quote(trip_request, *, miles=None, wait_minutes=0, discount: Discount | None
         if blocks:
             lines.append(Line(card.wait_label(wait_minutes), Decimal(blocks), wait_rate, kind="wait"))
         notes.append("The invoice uses the wait the driver app records, so it can differ from this price.")
+    # What the price as a whole promised is kept with its first line (the booking fee), as further
+    # keys of that saved line: no new column. `price` reads them back for a ride that was paid online
+    # (ADR 0050), so nothing about a paid price is worked out again from the card or the request.
+    if round_trip:
+        lines[0].extra["round_trip"] = True
+    if trip_request.return_ride == ReturnRide.WAIT:
+        lines[0].extra.update({"wait_free_minutes": card.wait_free_minutes,
+                               "wait_block_minutes": card.wait_block_minutes,
+                               "wait_rate": str(wait_rate or 0)})
     if not total(lines):
         raise PricingError(f"Nothing to charge on “{card}”.")
     if discount is not None:

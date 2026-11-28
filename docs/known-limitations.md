@@ -85,16 +85,92 @@ Tracked honestly so nothing here is discovered by surprise later.
   revisit if that changes.
 - **Privacy Policy and Terms of Use pages are drafts**, explicitly
   labeled "pending legal review" on the pages themselves. They describe
-  actual data handling but are not attorney-reviewed and contain no
-  pricing/cancellation/service-level terms (none have been defined).
+  actual data handling but are not attorney-reviewed. The Terms page
+  now states the cancellation and refund rule for a ride paid online
+  (ADR 0050); it contains no prices and no service-level terms. The
+  Privacy page does not yet mention that card payments are taken by
+  Stripe.
 - **A new kind of service or a named extra fee can't be added from the
   rate card** (ADR 0048): administrators edit the booking fee, loading
   fee, per-mile rate and wait rate of the three existing services.
-- **A quoted price has to be accepted by phone or website message**
-  (ADR 0047, 0049): staff email the price from the admin, but there is
-  no "accept" or "pay" link. Card payment and the refund rule are
-  decided (2026-11-26) and not built; the Terms page does not state
-  them yet.
+- **A quoted price is accepted by paying online, or by phone or website
+  message** (ADR 0047, 0049, 0050). The pay link is in the price email
+  only while online payment is switched on (Billing > Payment settings)
+  and the server has its two Stripe values; until then nothing changes.
+  There is no "accept without paying" link.
+- **Refunds are made by hand, in Stripe** (ADR 0050). The system never
+  refunds. A paid ride that is cancelled or declined is listed on the
+  dashboard under "Payments needing attention" until a person refunds
+  it in full in Stripe. A paid ride cancelled too late for a refund
+  stays on that list: there is no way to mark it "no refund due".
+  A partial refund is recorded but does not take a payment off the list.
+- **Nobody is emailed "your ride is confirmed" automatically** (ADR
+  0050). The texts a paying customer reads say the office schedules the
+  ride and confirms it by email. Scheduling the trip sends no email: a
+  person in the office has to tell the customer. The rider's "My trips"
+  shows Confirmed. The wording can be changed in Payment settings.
+- **The refund rule is written in two places** (ADR 0050): the text in
+  Payment settings (shown in the email, on the page before payment and
+  in the "payment received" email) and the fixed text on the website's
+  Terms page. Changing one does not change the other.
+- **A paid price can't be changed** (ADR 0050). Refund it in Stripe,
+  then send a new price. Extra waiting beyond what was paid for is a
+  line on the invoice; it is not charged to the card.
+- **The ride back of a paid round trip can have nothing to bill** (ADR
+  0050). When the paid price has no line for the ride back (fees
+  charged once, miles inside the card's included miles, no extra
+  waiting), "Create invoices" lists that trip as "Nothing to bill" and
+  makes one invoice for the booking. That is correct: the whole price
+  is on the first trip's invoice.
+- **A price paid online keeps the wait rules it was sold on; a price
+  that was only emailed does not** (ADR 0049, 0050). Editing a rate
+  card in place changes nothing for a ride that was paid online. For a
+  price that was emailed but not paid online, the invoice is still
+  worked out from that price's card as it is on the day of invoicing:
+  add a new card with a later start date instead of editing one that
+  has prices out.
+- **The pay link is as private as the email it is in** (ADR 0050).
+  Whoever has it can see the reference and the total and can pay. It
+  works until the pickup time, 30 days at most. A payment page at Stripe
+  closes after 60 minutes; the customer presses the link again.
+- **The page before payment is shown on the API's address**, not on
+  the website's (ADR 0050): the website redirects the pay link to
+  wherever `NEXT_PUBLIC_API_URL` points.
+- **Online payment was tested against Stripe's sandbox only in part**
+  (ADR 0050). Creating, reading and closing a payment page were tried
+  with a test key during development. The webhook, a real browser's
+  whole journey, and a restricted key limited to "Checkout Sessions:
+  Write" were not: the go-live checklist's test payment is where they
+  are first tried. Stripe's terms forbid testing with a real card.
+- **If Stripe's reports (the webhook) stop arriving**, payments are
+  still recorded by the page the payer returns to and by the daily
+  check. Refunds and disputes are only reported by the webhook, so they
+  would show late or, after Stripe stops retrying (three days), not at
+  all until someone looks in Stripe.
+- **A page closed for a newer price or a cancellation is asked about
+  once a day, not at once** (ADR 0050). If the customer had paid on it
+  and the news was lost, the payment shows as "needs attention" after
+  the next daily check (for pages up to 3 days old), or at once when an
+  Administrator presses "Check with Stripe" on that payment. "Check
+  with Stripe" asks about the payment only: it does not read refunds.
+- **A dispute reported before its payment was recorded is not
+  recorded** (ADR 0050). A refund in that order is handled (Stripe is
+  asked about the payment first), but a dispute report does not name
+  the price, so it is remembered as handled without a payment to put it
+  on. Disputes arrive days after a payment, and by then the daily check
+  has recorded it, so this needs the webhook to have been failing for
+  days.
+- **If Stripe answers a new payment page with a server error (500), the
+  pay button says "not available" for up to about 25 minutes** (ADR
+  0050). Stripe repeats that answer for the same attempt, and its
+  documentation says not to start a new attempt until the first one's
+  outcome is known. A new attempt starts by itself once the first is
+  too old to finish. The customer can call meanwhile.
+- **A request or price that has a payment can never be deleted** (ADR
+  0046, 0050), including a test payment made while setting up. Set the
+  request Cancelled.
+- **The system records what the customer paid, not what reached the
+  bank**: Stripe's fee and payouts are only in Stripe.
 - **The miles on the price page are an estimate, not the driving
   distance** (ADR 0049). They come from the centre points of the two
   ZIP codes with one factor for every road, so they can be several
@@ -133,9 +209,11 @@ Tracked honestly so nothing here is discovered by surprise later.
   covered gets no invoice and stays listed under "could not be billed",
   with the reason.
 - **No rate schedule or EDI.** Structural Payer (ADR 0017), Billing
-  (ADR 0018), and Claims (ADR 0019) domains exist, but rate schedules,
-  EDI/clearinghouse/billing-vendor integration, and payment processing
-  don't.
+  (ADR 0018), and Claims (ADR 0019) domains exist, but rate schedules and
+  EDI/clearinghouse/billing-vendor integration don't. Payment
+  processing exists only for an emailed private-pay price (ADR 0050):
+  an invoice can't be paid online, and no invoice is marked Paid
+  automatically.
 - **Notifications are email-only, no retry.** A new trip request emails
   staff and the customer once; if the send fails it's logged to
   `NotificationLog` (visible in `/admin/`) but not automatically

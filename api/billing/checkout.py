@@ -11,7 +11,9 @@ The rules it keeps:
 
 - **One open payment page per price.** A second press of the button, or a
   second browser, is sent to the page that is already open. A new page is
-  only opened once the last one has closed.
+  only opened once Stripe itself says the last one closed unpaid: our own
+  clock is never enough, because a page can have been paid without the
+  news reaching us.
 - **Stripe's own answer decides.** `apply_session` is the one place a
   payment is marked paid, and it is only ever given what Stripe answered
   when asked about the session: never a webhook's contents.
@@ -28,6 +30,7 @@ import hashlib
 import hmac
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -64,6 +67,13 @@ WAITING_RULE = (
 # A payment row made before Stripe answered is tried again with the same closing time, and
 # Stripe refuses a closing time less than 30 minutes away: past this point a new attempt starts.
 RETRY_NEEDS = timedelta(minutes=35)
+# Two presses at the same moment ask Stripe for the same page under the same number. Stripe answers
+# the second "409, that number is in use" while the first is still being worked on, and says to wait
+# and ask again under the same number. These are the waits, in seconds.
+IN_USE_PAUSES = (0.4, 0.8, 1.6)
+IN_USE_CODE = "idempotency_key_in_use"
+# A refund reported before its payment was recorded: at most this many pages of the price are asked about.
+CATCH_UP_LIMIT = 10
 # The daily check looks this far back.
 RECHECK_DAYS = 3
 RECHECK_LIMIT = 50
@@ -222,18 +232,28 @@ def start(quote_id) -> Started:
     Send the customer to Stripe's page for this price: the page that is
     already open if there is one, a new one otherwise.
 
-    In three steps, so that no database lock is held while Stripe is asked:
-    1. With the request locked: check every rule, then find the open
+    In four steps, so that no database lock is held while Stripe is asked:
+    1. Ask Stripe about every page of this price whose time has run out
+       but that is still Open here (`_settle_closed_pages`). A page that
+       was paid without the news reaching us is recorded now, and the
+       customer is told "already paid" instead of being charged twice.
+       If Stripe can't be asked, nothing new is opened.
+    2. With the request locked: check every rule, then find the open
        payment of this price or save a new one (with its closing time).
-    2. Ask Stripe for the page, under the attempt's own number. Asking
+    3. Ask Stripe for the page, under the attempt's own number. Asking
        twice for the same attempt gives the same page, so two browsers,
        or a retry after a timeout, can never open two.
-    3. With the request locked again: store the page, and check that
+    4. With the request locked again: store the page, and check that
        nothing changed meanwhile (a cancellation, a newer price).
     """
     now = timezone.now()
+    if not payments.payments_on():
+        return Started(refusal="")  # and Stripe is asked nothing while online payment is off
+    try:
+        _settle_closed_pages(quote_id, now)
+    except PaymentError:
+        return Started(unavailable=True)
     request_id = Quote.objects.filter(pk=quote_id).values_list("trip_request_id", flat=True).first()
-    closed_early: list[str] = []
     with transaction.atomic():
         trip_request = _lock_request(request_id) if request_id else None
         quote = Quote.objects.filter(pk=quote_id).first()
@@ -245,10 +265,12 @@ def start(quote_id) -> Started:
             if current is None and _usable(row, now):
                 current = row
                 continue
-            # Closed at Stripe by now, or never opened there: it makes way for a new attempt.
-            _set_status(row.pk, [PaymentStatus.OPEN], PaymentStatus.EXPIRED)
             if row.session_id:
-                closed_early.append(row.session_id)
+                # A page Stripe opened is closed on Stripe's own answer only (step 1), never by our
+                # clock. One that is still open here may yet be paid: no second page beside it.
+                return Started(unavailable=True)
+            # Never opened at Stripe: it makes way for a new attempt.
+            _set_status(row.pk, [PaymentStatus.OPEN], PaymentStatus.EXPIRED)
         if current is None:
             last = quote.payments.aggregate(last=Max("attempt"))["last"] or 0
             current = Payment.objects.create(
@@ -256,23 +278,32 @@ def start(quote_id) -> Started:
                 currency=payments.CURRENCY, expires_at=payments.session_expiry(now),
             )
         reference = payments.reference(trip_request.pk)
-    expire_at_stripe(closed_early)
 
     if current.session_id and current.session_url:
         return _send_to(current.session_url)
 
-    try:
-        session = payments.get_provider().create_session(
-            amount_cents=current.amount_cents, reference=reference, quote_id=quote.pk,
-            idempotency_key=f"{quote.pk}-{current.attempt}", success_url=payments.success_url(),
-            cancel_url=payments.cancel_url(), expires_at=current.expires_at,
-        )
-    except PaymentError as exc:
-        if exc.http_status is not None and 400 <= exc.http_status < 500 and exc.http_status != 429:
-            # Stripe refused this attempt itself: asking again under the same number can't work.
-            _set_status(current.pk, [PaymentStatus.OPEN], PaymentStatus.FAILED, session_id__isnull=True)
-        # Otherwise the row stays: the next press asks again under the same number and closing time.
-        return Started(unavailable=True)
+    session = None
+    for pause in (*IN_USE_PAUSES, None):
+        try:
+            session = payments.get_provider().create_session(
+                amount_cents=current.amount_cents, reference=reference, quote_id=quote.pk,
+                idempotency_key=f"{quote.pk}-{current.attempt}", success_url=payments.success_url(),
+                cancel_url=payments.cancel_url(), expires_at=current.expires_at,
+            )
+            break
+        except PaymentError as exc:
+            in_use = exc.http_status == 409 or exc.code == IN_USE_CODE
+            if in_use and pause is not None:
+                # Another press of the button is opening this same page right now (a double click):
+                # wait, then ask again under the same number, which gives the same page.
+                time.sleep(pause)
+                continue
+            if not in_use and exc.http_status is not None and 400 <= exc.http_status < 500 \
+                    and exc.http_status != 429:
+                # Stripe refused this attempt itself: asking again under the same number can't work.
+                _set_status(current.pk, [PaymentStatus.OPEN], PaymentStatus.FAILED, session_id__isnull=True)
+            # Otherwise the row stays: the next press asks again under the same number and closing time.
+            return Started(unavailable=True)
 
     with transaction.atomic():
         trip_request = _lock_request(request_id)
@@ -301,6 +332,47 @@ def _usable(row, now) -> bool:
     return row.expires_at - now >= RETRY_NEEDS
 
 
+def _settle_closed_pages(quote_id, now) -> None:
+    """
+    Before a new page is opened for a price, ask Stripe about every page
+    of it that Stripe opened, that is still Open here, and that can't be
+    used any more (its closing time has passed). The customer may have
+    paid on it without the news ever reaching us (no webhook, the return
+    page never loaded): opening a second page then would charge them
+    twice, and closing the first by our own clock would lose the payment.
+
+    What Stripe answers is recorded the usual way (`apply_session`): paid
+    becomes Paid or Needs attention, closed becomes Expired. A page Stripe
+    still shows as open is closed there first, and Stripe's answer to that
+    is what gets recorded.
+
+    Raises PaymentError when Stripe can't be asked, or won't close a page:
+    the caller then opens nothing.
+    """
+    stale, keep = [], None
+    for row in Payment.objects.filter(quote_id=quote_id, status=PaymentStatus.OPEN).order_by("-attempt"):
+        if keep is None and _usable(row, now):
+            keep = row
+        elif row.session_id:
+            stale.append((row.pk, row.session_id))
+    if not stale:
+        return
+    provider = payments.get_provider()
+    for payment_id, session_id in stale:
+        try:
+            state = provider.retrieve_session(session_id)
+        except PaymentError as exc:
+            if exc.http_status != 404:
+                raise
+            # Stripe doesn't know this page under the server's key (a page from testing, after the
+            # key was changed): nobody can pay on it through this account, now or later.
+            _set_status(payment_id, [PaymentStatus.OPEN], PaymentStatus.EXPIRED)
+            continue
+        if state.status == "open":
+            state = provider.expire_session(session_id)
+        apply_session(state)
+
+
 def _send_to(url: str) -> Started:
     # The customer is only ever sent to Stripe's own payment page.
     if not url.startswith(payments.CHECKOUT_PREFIX):
@@ -326,6 +398,11 @@ def expire_open(trip_request, *, keep_quote=None) -> int:
     as well as that can be done. If Stripe can't be reached the page closes
     by itself within the hour, and a payment made on it meanwhile is
     recorded as "needs attention" rather than accepted.
+
+    Stripe is not asked here whether a page was already paid (this runs
+    inside the office's or the rider's own action). The daily check asks
+    about every page closed this way, so a payment whose news was lost
+    still comes to light.
 
     Safe on any path: with the payment tables missing it does nothing.
     """
@@ -532,6 +609,48 @@ def _by_intent(payment_intent_id) -> Payment | None:
             .filter(payment_intent_id=payment_intent_id, status__in=MONEY_ARRIVED).first())
 
 
+def catch_up(payment_intent_id, quote_hint) -> None:
+    """
+    A refund can be reported before the payment it refunds was recorded
+    here: the payment's own report is late or lost, and the payer never
+    reached the return page. Recording the refund then finds no payment,
+    and the report would be remembered as handled and never sent again.
+
+    So when no recorded payment carries this payment id, Stripe is asked
+    about the pages of the price the charge names (the quote id this system
+    put on the payment at Stripe), and its answers are recorded the usual
+    way. The report only chooses which of OUR pages to ask about: what
+    Stripe answers about each one decides, as everywhere else.
+
+    Does nothing for a charge that names no price of ours. Raises
+    PaymentError when Stripe can't be asked, so the caller can have the
+    report sent again.
+    """
+    if _by_intent(payment_intent_id) is not None:
+        return
+    try:
+        quote_id = uuid.UUID(quote_hint) if isinstance(quote_hint, str) and len(quote_hint) == 36 else None
+    except ValueError:
+        quote_id = None
+    if quote_id is None:
+        return
+    sessions = list(
+        Payment.objects.filter(quote_id=quote_id, status__in=NOT_FINAL, session_id__isnull=False)
+        .order_by("-attempt").values_list("session_id", flat=True)[:CATCH_UP_LIMIT]
+    )
+    if not sessions:
+        return
+    provider = payments.get_provider()
+    for session_id in sessions:
+        try:
+            state = provider.retrieve_session(session_id)
+        except PaymentError as exc:
+            if exc.http_status == 404:
+                continue  # Stripe doesn't know this page under this key: nothing to record
+            raise
+        apply_session(state)
+
+
 def record_refund(payment_intent_id, amount_refunded) -> bool:
     """
     Stripe reports money refunded on a payment: keep the total refunded so
@@ -593,21 +712,29 @@ def daily_check(now=None) -> dict | str:
     """
     Ask Stripe again about every recent payment that isn't settled, so a
     payment whose webhook never arrived is still recorded. "Recent" is the
-    last three days; "not settled" is still open, or closed by us before
-    Stripe's own closing time (a cancellation or a newer price, where
-    Stripe may not have heard). Also sends any email a recorded payment
-    still owes. Does nothing, and asks Stripe nothing, while online payment
-    isn't set up on the server.
+    last three days. "Not settled" is every page Stripe opened that isn't
+    recorded as paid: still Open, or Expired or Failed here. A page is
+    marked Expired here for a newer price, a cancellation or a decline
+    without Stripe being asked, and the customer may have paid on it all
+    the same. Asking about a page that really closed unpaid changes
+    nothing. The pages still Open are asked about first.
+
+    Also sends any email a recorded payment still owes. Does nothing, and
+    asks Stripe nothing, while online payment isn't set up on the server.
     """
     if not payments.configured():
         return "off"
     now = now or timezone.now()
     since = now - timedelta(days=RECHECK_DAYS)
-    rows = payments.safe_read(lambda: list(
-        Payment.objects.filter(created_at__gte=since)
-        .filter(Q(status=PaymentStatus.OPEN) | Q(status=PaymentStatus.EXPIRED, updated_at__lt=F("expires_at")))
-        .order_by("created_at")[:RECHECK_LIMIT]
-    ), None)
+
+    def unsettled():
+        recent = Payment.objects.filter(created_at__gte=since).order_by("created_at")
+        still_open = list(recent.filter(status=PaymentStatus.OPEN)[:RECHECK_LIMIT])
+        closed_here = recent.filter(status__in=(PaymentStatus.EXPIRED, PaymentStatus.FAILED),
+                                    session_id__isnull=False)
+        return still_open + list(closed_here[:RECHECK_LIMIT - len(still_open)])
+
+    rows = payments.safe_read(unsettled, None)
     if rows is None:
         return "off"
     try:
@@ -617,9 +744,10 @@ def daily_check(now=None) -> dict | str:
     result = {"checked": 0, "paid": 0, "needs_attention": 0, "unreachable": 0}
     started, misses = time.monotonic(), 0
     for row in rows:
+        closes_now = row.status == PaymentStatus.OPEN and row.expires_at and row.expires_at <= now
         if not row.session_id:
             # Never opened at Stripe: nothing to ask, it just closes at its time.
-            if row.status == PaymentStatus.OPEN and row.expires_at and row.expires_at <= now:
+            if closes_now:
                 _set_status(row.pk, [PaymentStatus.OPEN], PaymentStatus.EXPIRED)
             continue
         if misses >= 2 or time.monotonic() - started > RECHECK_SECONDS:
@@ -627,7 +755,13 @@ def daily_check(now=None) -> dict | str:
             continue
         try:
             state = provider.retrieve_session(row.session_id)
-        except PaymentError:
+        except PaymentError as exc:
+            if exc.http_status == 404:
+                # Stripe doesn't know this page under the server's key (a page from testing, after
+                # the key was changed): there is nothing to record, and it is not a reason to stop.
+                if closes_now:
+                    _set_status(row.pk, [PaymentStatus.OPEN], PaymentStatus.EXPIRED)
+                continue
             misses += 1
             result["unreachable"] += 1
             continue

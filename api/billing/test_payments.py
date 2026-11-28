@@ -281,7 +281,7 @@ class StripeProviderTests(PaymentTestCase):
     def test_a_session_that_is_not_stripes_page_or_not_this_keys_mode_is_refused(self):
         for change in ({"url": "https://evil.example.test/c/pay/cs_test_a1B2c3"}, {"url": None},
                        {"url": "http://checkout.stripe.com/c/pay/x"}, {"livemode": True}, {"id": "../x"},
-                       {"expires_at": "soon"}):
+                       {"expires_at": "soon"}, {"expires_at": 10 ** 18}, {"expires_at": -(10 ** 14)}):
             with self.subTest(change=change), self.call(Reply(body=session_body(**change))):
                 with self.assertLogs("billing.payments", "WARNING"), self.assertRaises(payments.PaymentError):
                     self.stripe.create_session(**create_args())
@@ -428,6 +428,17 @@ class FakeProviderTests(PaymentTestCase):
         with self.assertRaises(payments.PaymentError) as raised:
             self.provider.create_session(**create_args(amount_cents=7000))
         self.assertEqual(raised.exception.code, "idempotency_error")
+
+    def test_a_number_still_being_worked_on_gets_stripes_409(self):
+        """What Stripe answers the second of two requests under one number while the first is executing."""
+        args = create_args()
+        self.provider.in_use.add(args["idempotency_key"])
+        with self.assertRaises(payments.PaymentError) as raised:
+            self.provider.create_session(**args)
+        self.assertEqual((raised.exception.http_status, raised.exception.code), (409, "idempotency_key_in_use"))
+        self.assertEqual(self.provider.sessions, {})
+        self.provider.in_use.clear()
+        self.assertEqual(self.provider.create_session(**args).id, "cs_test_fake0001")
 
     def test_it_applies_the_same_rules_as_the_real_one_before_opening(self):
         for change in ({"amount_cents": 49}, {"reference": "#3FA9C2D1 Jamie Chen"}, {"quote_id": "x"}):
@@ -724,6 +735,13 @@ class PaymentAdminTests(PaymentTestCase):
         self.assertContains(page, reference)
         self.assertContains(page, "$64.80")
         self.assertNotContains(page, "Stripe TEST MODE")  # nothing is configured
+        # The list itself says whether a payment is real or a test one (the go-live checklist looks for it).
+        self.assertContains(page, "Real or test")
+        self.assertContains(page, "Stripe TEST payment (no real money)")
+        self.assertNotContains(page, "Real payment")
+        Payment.objects.filter(pk=payment.pk).update(livemode=True)
+        self.assertContains(self.client.get("/admin/billing/payment/"), "Real payment")
+        Payment.objects.filter(pk=payment.pk).update(livemode=False)
         detail = self.client.get(f"/admin/billing/payment/{payment.pk}/change/")
         self.assertContains(detail, reference)
         self.assertContains(detail, "cs_test_fake0001")

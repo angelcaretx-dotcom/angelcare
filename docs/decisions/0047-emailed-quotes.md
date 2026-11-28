@@ -109,7 +109,8 @@ rider's "My trips" status no longer say "we'll call you".
 - The customer still has to call or write to accept: there is no
   "accept this price" link. A card payment link is decided but not built
   (ADR 0049, "Decided, not built yet"), and the quote record is where an
-  acceptance would be kept.
+  acceptance would be kept. (Built since: ADR 0050. A payment is kept in
+  its own table, linked to the quote.)
 - The price is only as good as the private-pay rate card. With no card
   in effect on the ride's date, no price can be sent.
 - A quote for a facility's own contract isn't covered: a facility

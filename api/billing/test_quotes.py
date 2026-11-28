@@ -1106,6 +1106,27 @@ class AdminTests(QuoteTestCase):
         self.assertContains(page, "/admin/billing/ratecard/")
         self.assertContains(page, "/admin/billing/invoice/create-batch/")
 
+    def test_the_office_guide_says_where_paid_rides_and_payments_needing_attention_appear(self):
+        """Online payment (ADR 0050): step 3, and the payment pages linked only for those who can open them."""
+        guide = "/admin/organization/organization/guide/"
+        self.login("Dispatcher")
+        page = self.client.get(guide)
+        self.assertContains(page, "3. The customer pays online, or calls")
+        self.assertContains(page, "Paid, waiting to be scheduled")
+        self.assertContains(page, "Payments needing attention")
+        self.assertContains(page, "The system never refunds by itself")
+        self.assertContains(page, "An Administrator looks after that list and the refunds.")
+        self.assertNotContains(page, "/admin/billing/payment/")
+        self.assertNotContains(page, "/admin/billing/paymentterms/")
+        self.assertNotRegex(page.content.decode(), r"\$\s?\d")  # every staff member reads this page: no amounts
+        self.client.logout()
+        self.login("Administrator")
+        page = self.client.get(guide)
+        self.assertContains(page, "/admin/billing/payment/")
+        self.assertContains(page, "/admin/billing/paymentterms/")
+        self.assertContains(page, "Check with Stripe")
+        self.assertNotContains(page, "An Administrator looks after that list and the refunds.")
+
     def test_a_new_rate_card_starts_with_fees_once_and_fifteen_minute_wait_blocks(self):
         self.login("Administrator")
         form = self.client.get("/admin/billing/ratecard/add/").context["adminform"].form
