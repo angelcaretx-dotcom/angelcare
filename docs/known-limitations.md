@@ -147,12 +147,28 @@ Tracked honestly so nothing here is discovered by surprise later.
   check. Refunds and disputes are only reported by the webhook, so they
   would show late or, after Stripe stops retrying (three days), not at
   all until someone looks in Stripe.
-- **A page closed for a newer price or a cancellation is asked about
-  once a day, not at once** (ADR 0050). If the customer had paid on it
-  and the news was lost, the payment shows as "needs attention" after
-  the next daily check (for pages up to 3 days old), or at once when an
-  Administrator presses "Check with Stripe" on that payment. "Check
-  with Stripe" asks about the payment only: it does not read refunds.
+- **A page closed for a newer price or a cancellation is not asked
+  about at that moment** (ADR 0050). If the customer had paid on it
+  and the news was lost, the payment comes to light at the next press
+  of a pay button for that request (which is then refused instead of
+  charging twice), at the next daily check (for pages up to 3 days
+  old), or at once when an Administrator presses "Check with Stripe"
+  on that payment. "Check with Stripe" asks about the payment only: it
+  does not read refunds. The pay button asks about the newest five
+  such pages of a request; a request with more than five unsettled
+  closed pages at once relies on the daily check for the rest.
+- **Never put a test key, or another Stripe account's key, on the
+  server while real payment pages from the last 3 days are unsettled**
+  (ADR 0050). Under a test key a real page is left alone (the pay
+  button says "not available" until the real key is back). Under
+  another account's real key Stripe answers "not found" and the page
+  is closed here, so a payment made on it would only be seen in
+  Stripe.
+- **A full refund reported before its payment was recorded still sends
+  "We received your payment"** (ADR 0050). The payment is recorded
+  first, with its two emails, and then the refund, with the office's
+  refund email. This needs the payment's own report to have been lost
+  and the refund made in Stripe before the daily check.
 - **A dispute reported before its payment was recorded is not
   recorded** (ADR 0050). A refund in that order is handled (Stripe is
   asked about the payment first), but a dispute report does not name

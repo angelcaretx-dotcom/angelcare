@@ -87,6 +87,29 @@ class NotificationServiceTests(TestCase):
         self.assertTrue(all(log.status == NotificationStatus.FAILED for log in logs))
         self.assertTrue(all("simulated provider outage" in log.error_message for log in logs))
 
+    def test_a_failed_send_never_puts_an_email_address_in_the_server_log(self):
+        """The address and the mail server's own words stay in the notification record, for staff."""
+
+        class RefusingProvider(EmailProvider):
+            def send(self, *, to: str, subject: str, body_text: str, body_html: str | None = None) -> None:
+                raise RuntimeError(f"550 mailbox unavailable: {to}")
+
+        trip_request = make_trip_request()
+        with self.assertLogs("notifications.services", level="ERROR") as captured:
+            NotificationService(email_provider=RefusingProvider()).notify_new_trip_request(trip_request)
+
+        written = " ".join(captured.output)
+        self.assertIn("type=new_trip_request_customer", written)
+        self.assertIn("error=RuntimeError", written)
+        self.assertNotIn("@", written)
+        self.assertNotIn("mailbox unavailable", written)
+        record = NotificationLog.objects.get(recipient="alex@example.com")
+        self.assertIn("550 mailbox unavailable: alex@example.com", record.error_message)
+
+    def test_a_mail_server_that_stops_answering_fails_the_send(self):
+        # Without a limit the send would hold the request until the platform ends it.
+        self.assertEqual(settings.EMAIL_TIMEOUT, 10)
+
     def test_staff_email_links_to_the_request(self):
         provider = RecordingEmailProvider()
         trip_request = make_trip_request()

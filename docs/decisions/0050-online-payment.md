@@ -131,7 +131,7 @@ An attempt is one Stripe Checkout Session and one row in
   and the customer sees the refusal.
 - **A page closes after 60 minutes** if unpaid. The customer can press
   the button in the email again and gets a new one.
-- **Before a new page is opened, Stripe is asked about the old one.**
+- **Before a new page is opened, Stripe is asked about the old ones.**
   Our own clock is not enough: the customer may have paid on the old
   page without the news reaching us (no webhook, and the return page
   never loaded). If Stripe says it was paid, the payment is recorded
@@ -139,6 +139,17 @@ An attempt is one Stripe Checkout Session and one row in
   second page. If Stripe still shows the old page as open, it is closed
   at Stripe first. If Stripe cannot be asked, the customer sees "Online
   payment is not available right now" and no second page is opened.
+  This covers two kinds of page: a page of this price whose hour has
+  passed, and a page of the same request that was closed here without
+  Stripe's word (a newer price, a cancellation, a decline), the newest
+  five of them. Once Stripe has confirmed a page closed, its address is
+  blanked in our table and it is never asked about again.
+- **"Not found" from Stripe is believed only when it can be.** A page
+  made with a test key is unknown to the real key (the go-live case),
+  and is closed here. A real page asked about under a test key is also
+  "not found", paid or not: that answer is never used to close it. The
+  pay button says "not available" and the daily check leaves the page
+  for a day when the real key is back.
 - **A double click** sends two requests for the same page at the same
   moment. Stripe answers the second one "409, that key is in use" while
   it works on the first, and its documentation says to wait and ask
@@ -155,8 +166,9 @@ facility in their portal); or another payment for the request is
 accepted. If Stripe cannot be reached at that moment, the page still
 closes by itself within the hour, and a payment made on it meanwhile is
 not accepted quietly: see "needs attention" below. Stripe is not asked
-at that moment whether the page was paid. The daily check asks, for
-every page marked closed this way, for the next 3 days.
+at that moment whether the page was paid. The next press of a pay
+button for that request asks, and so does the daily check, for every
+page marked closed this way, for the next 3 days.
 
 ### Stripe's own answer decides, never the webhook's word
 
@@ -184,11 +196,12 @@ there:
 - **The daily check** (the existing daily job). It asks Stripe again
   about every page of the last 3 days that is not recorded as paid, so
   a payment whose webhook never arrived is still recorded. That means
-  every page still Open, and every page marked Expired or Failed here,
-  whenever and however it was closed: asking about a page that really
-  closed unpaid changes nothing. The pages still Open are asked about
-  first, at most 50 pages a run. It also sends any email a recorded
-  payment still owes.
+  every page still Open, and every page marked Expired or Failed here
+  that Stripe has not yet confirmed closed. A page that really closed
+  unpaid is asked about once and then left alone. The pages still Open
+  are asked about first, at most 50 pages a run. A payment that cannot
+  be recorded is counted and never stops the ones after it. It also
+  sends any email a recorded payment still owes.
 - **"Check with Stripe"**, a button on a payment's page in the admin.
 
 A payment is accepted only when Stripe says it is paid **and** all of
@@ -332,7 +345,11 @@ dropped before anything reads them.
 **Logs** hold the step, the kind of error, the HTTP status, and Stripe's
 own request id and error code. Never a key, a token, a webhook's
 contents, a reply from Stripe, an email address or anything about a
-rider.
+rider. That includes an email that could not be sent: the server log
+gets the kind of email and the kind of error, and the address and the
+mail server's own words are kept in the notification record, where
+staff can read them. A send to a mail server that stops answering
+fails after 10 seconds (`EMAIL_TIMEOUT`) and is tried again later.
 
 ### What is kept here: three new tables
 

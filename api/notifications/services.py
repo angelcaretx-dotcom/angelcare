@@ -451,11 +451,13 @@ class NotificationService:
         except Exception as exc:  # noqa: BLE001 - deliberately broad: any
             # provider failure must be caught here, logged, and never
             # propagate into the request/response cycle.
+            # The log gets the kind of email and the kind of error only. The address and the mail
+            # server's own words (which often repeat the address) are kept in the notification
+            # record below, where staff can read them: the server log never holds an email address.
             logger.error(
-                "Notification send failed: type=%s recipient=%s error=%s",
+                "Notification send failed: type=%s error=%s",
                 notification_type,
-                to,
-                exc,
+                type(exc).__name__,
             )
             NotificationLog.objects.create(
                 notification_type=notification_type,
