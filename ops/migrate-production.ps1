@@ -45,6 +45,14 @@ $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
 try { $pw = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
 finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 if (-not $pw) { throw "Password is required." }
+# One or two stars on the line above means the paste did not go in (2026-12-03:
+# a single character was sent to the database and the run stopped on an error).
+if ($pw.Length -lt 4) {
+    $pw = $null
+    Write-Host "`nOnly a character or two was entered, so the paste did not work. Nothing was changed." -ForegroundColor Yellow
+    Write-Host "Copy the password again, run this again, and paste with a right-click (not Ctrl+V)." -ForegroundColor Yellow
+    exit 1
+}
 
 $enc = [uri]::EscapeDataString($pw)
 $hostPart = "postgres.ngdxyafqvwxejpxucexh:$enc@aws-0-us-west-2.pooler.supabase.com"
@@ -57,8 +65,36 @@ $env:DATABASE_URL = $sessionUrl
 
 try {
     Write-Host "`nMigrations not yet applied to production:" -ForegroundColor Cyan
-    $plan = & .venv\Scripts\python.exe manage.py showmigrations --plan 2>$null
-    if ($LASTEXITCODE -ne 0) { throw "Couldn't connect - check the password. Nothing was changed." }
+    # The error text goes to a file through cmd, never through PowerShell: under
+    # "Stop", Windows PowerShell 5.1 ends the script at the first error line a
+    # program prints, so a wrong password showed a "Traceback" instead of the
+    # sentence below (2026-12-03). Only the kind of failure is shown.
+    $errFile = Join-Path $env:TEMP ("angelcare-migrate-" + [guid]::NewGuid().ToString("N") + ".txt")
+    try {
+        $plan = & cmd /c ".venv\Scripts\python.exe manage.py showmigrations --plan 2>`"$errFile`""
+        $listed = $LASTEXITCODE
+        $why = ""
+        if (Test-Path $errFile) { $why = (Get-Content $errFile -ErrorAction SilentlyContinue | Out-String) }
+    }
+    finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
+    if ($listed -ne 0) {
+        Write-Host "Could not read the list from production. Nothing was changed." -ForegroundColor Yellow
+        if ($why -match "password authentication failed|SASL|Wrong password") {
+            Write-Host "Reason: the database did not accept the password. Copy it again and run this again." -ForegroundColor Yellow
+            Write-Host "Do NOT reset the password in Supabase: a reset takes the live site down." -ForegroundColor Yellow
+        } elseif ($why -match "timeout|could not translate host|Name or service not known|getaddrinfo|could not connect|Connection refused|network") {
+            Write-Host "Reason: the database could not be reached from this computer (internet, VPN or firewall)." -ForegroundColor Yellow
+        } elseif ($why -match "(?<said>FATAL: [^\r\n]{1,200})") {
+            # The database server's own sentence: it never holds the password.
+            Write-Host "Reason: the database refused the connection ($($Matches['said'].Trim()))." -ForegroundColor Yellow
+            Write-Host "Most often the password is wrong: copy it again and run this again. Do NOT reset it." -ForegroundColor Yellow
+        } elseif ($why -match "(?m)^(?<kind>[A-Za-z_.]+(Error|Exception|Configured))\b") {
+            Write-Host "Reason: $($Matches['kind']). Send this window to whoever maintains the code." -ForegroundColor Yellow
+        } else {
+            Write-Host "Reason: unknown. Send this window to whoever maintains the code." -ForegroundColor Yellow
+        }
+        exit 1
+    }
     $pending = $plan | Select-String "\[ \]"
     if (-not $pending) {
         Write-Host "None - production is already up to date." -ForegroundColor Green
