@@ -177,6 +177,46 @@ class PaidInvoiceTests(PaidRideTestCase):
         self.assertEqual(sum(invoice.amount for invoice in made), payment.paid)
         self.assertEqual({invoice.rate_card_id for invoice in made}, {self.card.pk})
 
+    def test_a_damaged_saved_price_is_refused_for_its_own_rides_and_never_stops_the_invoice_run(self):
+        """A saved price is written by the system only; if one is damaged in the database, a person bills it."""
+        self.fees_once()
+        request, quote, payment = self.paid_booking("wait", wait_minutes=40)
+        there, back = self.ride(request, waited=70)
+        good = [dict(entry) for entry in quote.lines]
+        fine_request, _, fine_payment = self.paid_booking("none", email="other@example.com")
+        self.ride(fine_request)
+
+        def damaged(index, name, value):
+            lines = [dict(entry) for entry in good]
+            lines[index][name] = value
+            return lines
+
+        cases = [damaged(0, name, value)
+                 for name in ("wait_free_minutes", "wait_block_minutes")
+                 for value in ("abc", None, [15], "15.0", "", -5, True, 0.5)]
+        cases += [damaged(0, "wait_rate", value) for value in (None, "x", "", True, "-1.00", "NaN")]
+        cases += [damaged(0, "amount", "x"), damaged(0, "quantity", None), damaged(0, "unit", None), 7]
+        for lines in cases:
+            Quote.objects.filter(pk=quote.pk).update(lines=lines)
+            Invoice.objects.all().delete()
+            made, skipped = self.invoiced()
+            refused = {trip.pk: why for trip, why in skipped}
+            # The damaged booking's rides are refused in words (never an error, never a guess)...
+            self.assertTrue(refused, lines)
+            self.assertTrue(set(refused) <= {there.pk, back.pk}, lines)
+            self.assertEqual(set(refused.values()), {pricing.UNREADABLE_PRICE}, lines)
+            # ...and the other booking of the run is invoiced as paid.
+            other = [invoice for invoice in made if invoice.trip.trip_request_id == fine_request.pk]
+            self.assertEqual([invoice.amount for invoice in other], [fine_payment.paid], lines)
+            # The profit report and driver pay get "unknown", not an error.
+            self.assertIsNone(pricing.trip_charge(Trip.objects.get(pk=next(iter(refused)))))
+
+        # Undamaged, the same run bills both bookings.
+        Quote.objects.filter(pk=quote.pk).update(lines=good)
+        Invoice.objects.all().delete()
+        made, skipped = self.invoiced()
+        self.assertEqual((len(made), skipped), (3, []))
+
     def test_the_wait_rules_of_a_card_edited_after_payment_change_nothing(self):
         """What was bought is judged by the free minutes, the block and the rate the price was sold on."""
         self.fees_once()

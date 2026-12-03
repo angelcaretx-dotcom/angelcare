@@ -313,6 +313,13 @@ def ride_back_has_no_set_time(trip_request) -> bool:
     return not (trip_request.return_ride == ReturnRide.SCHEDULED and trip_request.return_datetime)
 
 
+# A saved price is written by this system only. If one is ever damaged (edited in the database),
+# the trip is refused with this sentence, like any other trip that can't be priced: one bad row
+# must never stop the invoice run for every other trip, or be billed on a guess.
+UNREADABLE_PRICE = "The price saved for this ride can't be read: bill this ride by hand."
+_UNREADABLE = (ArithmeticError, ValueError, TypeError, LookupError, AttributeError)
+
+
 def price(trip: Trip) -> tuple[RateCard, list[Line]]:
     """The rate card and charge lines for one completed or no-show trip."""
     if trip.status not in BILLED_STATUSES:
@@ -328,11 +335,15 @@ def price(trip: Trip) -> tuple[RateCard, list[Line]]:
         return card, [Line("No-show fee", Decimal(1), card.no_show_fee)]
     # The ride back of a booking has no request of its own (see `booking_request_id`).
     ride_back = not trip.trip_request_id
-    if quoted is not None and paid is not None and says_what_lines_are(quoted.lines) \
-            and not (ride_back and not _prices_a_ride_back(quoted)):
-        # Paid online: the paid price is final (ADR 0050). The invoice repeats what was paid,
-        # line for line, and adds only waiting beyond what was paid for.
-        return card, _paid_lines(trip, quoted, card, ride_back)
+    if quoted is not None and paid is not None:
+        try:
+            final = says_what_lines_are(quoted.lines) and not (ride_back and not _prices_a_ride_back(quoted))
+            if final:
+                # Paid online: the paid price is final (ADR 0050). The invoice repeats what was paid,
+                # line for line, and adds only waiting beyond what was paid for.
+                return card, _paid_lines(trip, quoted, card, ride_back)
+        except _UNREADABLE as exc:
+            raise PricingError(UNREADABLE_PRICE) from exc
 
     service = trip.service_type
     if card.base_for(service) is None:
@@ -374,7 +385,10 @@ def price(trip: Trip) -> tuple[RateCard, list[Line]]:
     if quoted is not None:
         # The emailed price had a discount (ADR 0051): this trip's share of it, in the dollars
         # the customer was shown. A ride that differs from the price is charged in full on top.
-        first, rest = discount_split(quoted.lines)
+        try:
+            first, rest = discount_split(quoted.lines)
+        except _UNREADABLE as exc:
+            raise PricingError(UNREADABLE_PRICE) from exc
         lines = _less_discount(lines, rest if ride_back else first)
     return card, lines
 
@@ -400,10 +414,19 @@ def _wait_sold(quote: Quote, card: RateCard, service: str) -> tuple[int, int, De
     paid. Only a price saved before they were kept falls back to the card.
     """
     sold = next((entry for entry in quote.lines if "wait_block_minutes" in entry), {})
-    free = int(sold.get("wait_free_minutes", card.wait_free_minutes))
-    block = max(1, int(sold.get("wait_block_minutes", card.wait_block_minutes)))
+    free = _saved_minutes(sold["wait_free_minutes"]) if "wait_free_minutes" in sold else card.wait_free_minutes
+    block = _saved_minutes(sold["wait_block_minutes"]) if sold else card.wait_block_minutes
     rate = Decimal(str(sold["wait_rate"])) if "wait_rate" in sold else card.wait_rate_for(service)
-    return free, block, rate or Decimal(0)
+    if rate is not None and (not rate.is_finite() or rate < 0):
+        raise ValueError("a saved wait rate must be an amount of money")
+    return free, max(1, block), rate or Decimal(0)
+
+
+def _saved_minutes(value) -> int:
+    """A count of minutes kept with a price: a whole number, never anything that merely converts to one."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("a saved count of minutes must be a whole number")
+    return value
 
 
 def _stored_line(entry: dict) -> Line:
